@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-search`: Full-text positional inverted index, Okapi `BM25` ranking, exact quoted
+//! phrase matching, `+must` / `-must_not` boolean filters, and Damerau-Levenshtein fuzzy search.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::string::String;
+use std::vec::Vec;
+
+pub type DocId = u64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchResult {
+    pub doc_id: DocId,
+    pub score: f64,
+}
+
+#[derive(Clone, Debug)]
+struct Posting {
+    doc_id: DocId,
+    positions: Vec<u32>,
+}
+
+/// Tokenizes `text` into lowercase alphanumeric terms along with their 0-based token positions.
+pub fn tokenize_with_positions(text: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut pos = 0u32;
+
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            out.push((cur.clone(), pos));
+            cur.clear();
+            pos += 1;
+        }
+    }
+    if !cur.is_empty() {
+        out.push((cur, pos));
+    }
+    out
+}
+
+/// Optimal String Alignment (restricted Damerau-Levenshtein) distance counting insertions,
+/// deletions, substitutions, and adjacent character transpositions.
+pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let m = ac.len();
+    let n = bc.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+
+    let width = n + 1;
+    let mut dp = vec![0usize; (m + 1) * width];
+    let mut i = 0;
+    while i <= m {
+        dp[i * width] = i;
+        i += 1;
+    }
+    let mut j = 0;
+    while j <= n {
+        dp[j] = j;
+        j += 1;
+    }
+
+    i = 1;
+    while i <= m {
+        j = 1;
+        while j <= n {
+            let cost = if ac[i - 1] == bc[j - 1] { 0 } else { 1 };
+            let del = dp[(i - 1) * width + j] + 1;
+            let ins = dp[i * width + (j - 1)] + 1;
+            let sub = dp[(i - 1) * width + (j - 1)] + cost;
+            let mut best = del.min(ins).min(sub);
+            if i > 1
+                && j > 1
+                && ac[i - 1] == bc[j - 2]
+                && ac[i - 2] == bc[j - 1]
+            {
+                best = best.min(dp[(i - 2) * width + (j - 2)] + 1);
+            }
+            dp[i * width + j] = best;
+            j += 1;
+        }
+        i += 1;
+    }
+    dp[m * width + n]
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParsedQuery {
+    pub optional_terms: Vec<String>,
+    pub must_terms: Vec<String>,
+    pub must_not_terms: Vec<String>,
+    pub phrases: Vec<Vec<String>>,
+}
+
+pub fn parse_search_query(raw: &str) -> ParsedQuery {
+    let mut pq = ParsedQuery::default();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let mut prefix = 0u8;
+        if (bytes[i] == b'+' || bytes[i] == b'-') && i + 1 < bytes.len() {
+            prefix = bytes[i];
+            i += 1;
+        }
+
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let phrase_slice = &raw[start..i];
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            let words: Vec<String> = tokenize_with_positions(phrase_slice)
+                .into_iter()
+                .map(|(w, _)| w)
+                .collect();
+            if words.len() >= 2 {
+                pq.phrases.push(words);
+            } else if let Some(single) = words.into_iter().next() {
+                match prefix {
+                    b'+' => pq.must_terms.push(single),
+                    b'-' => pq.must_not_terms.push(single),
+                    _ => pq.optional_terms.push(single),
+                }
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let token_slice = &raw[start..i];
+            for (term, _) in tokenize_with_positions(token_slice) {
+                match prefix {
+                    b'+' => pq.must_terms.push(term),
+                    b'-' => pq.must_not_terms.push(term),
+                    _ => pq.optional_terms.push(term),
+                }
+            }
+        }
+    }
+    pq
+}
+
+#[derive(Clone, Debug)]
+pub struct Bm25Index {
+    k1: f64,
+    b: f64,
+    doc_lengths: BTreeMap<DocId, u32>,
+    total_tokens: u64,
+    postings: BTreeMap<String, Vec<Posting>>,
+}
+
+impl Default for Bm25Index {
+    fn default() -> Bm25Index {
+        Bm25Index::new(1.2, 0.75)
+    }
+}
+
+impl Bm25Index {
+    pub fn new(k1: f64, b: f64) -> Bm25Index {
+        Bm25Index {
+            k1,
+            b,
+            doc_lengths: BTreeMap::new(),
+            total_tokens: 0,
+            postings: BTreeMap::new(),
+        }
+    }
+
+    pub fn doc_count(&self) -> usize {
+        self.doc_lengths.len()
+    }
+
+    pub fn remove_document(&mut self, doc_id: DocId) -> bool {
+        let Some(old_len) = self.doc_lengths.remove(&doc_id) else {
+            return false;
+        };
+        self.total_tokens = self.total_tokens.saturating_sub(old_len as u64);
+        for list in self.postings.values_mut() {
+            if let Ok(idx) = list.binary_search_by_key(&doc_id, |p| p.doc_id) {
+                list.remove(idx);
+            }
+        }
+        self.postings.retain(|_, list| !list.is_empty());
+        true
+    }
+
+    pub fn index_document(&mut self, doc_id: DocId, text: &str) {
+        self.remove_document(doc_id);
+        let tokens = tokenize_with_positions(text);
+        let doc_len = tokens.len() as u32;
+        self.doc_lengths.insert(doc_id, doc_len);
+        self.total_tokens += doc_len as u64;
+
+        let mut by_term: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for (term, pos) in tokens {
+            by_term.entry(term).or_default().push(pos);
+        }
+
+        for (term, positions) in by_term {
+            let list = self.postings.entry(term).or_default();
+            match list.binary_search_by_key(&doc_id, |p| p.doc_id) {
+                Ok(idx) => list[idx].positions = positions,
+                Err(idx) => list.insert(idx, Posting { doc_id, positions }),
+            }
+        }
+    }
+
+    fn avg_doc_len(&self) -> f64 {
+        if self.doc_lengths.is_empty() {
+            1.0
+        } else {
+            (self.total_tokens as f64) / (self.doc_lengths.len() as f64)
+        }
+    }
+
+    fn term_idf(&self, doc_freq: usize) -> f64 {
+        let n = self.doc_lengths.len() as f64;
+        let df = doc_freq as f64;
+        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+    }
+
+    fn docs_matching_phrase(&self, words: &[String]) -> BTreeSet<DocId> {
+        let mut matched = BTreeSet::new();
+        if words.is_empty() {
+            return matched;
+        }
+        let Some(first_list) = self.postings.get(&words[0]) else {
+            return matched;
+        };
+
+        for p0 in first_list {
+            let doc_id = p0.doc_id;
+            let mut valid_starts = p0.positions.clone();
+            let mut step = 1usize;
+            while step < words.len() && !valid_starts.is_empty() {
+                let Some(next_list) = self.postings.get(&words[step]) else {
+                    valid_starts.clear();
+                    break;
+                };
+                let Ok(idx) = next_list.binary_search_by_key(&doc_id, |p| p.doc_id) else {
+                    valid_starts.clear();
+                    break;
+                };
+                let next_pos = &next_list[idx].positions;
+                valid_starts.retain(|&s| next_pos.binary_search(&(s + (step as u32))).is_ok());
+                step += 1;
+            }
+            if !valid_starts.is_empty() {
+                matched.insert(doc_id);
+            }
+        }
+        matched
+    }
+
+    /// Executes a structured BM25 + phrase + boolean `+must`/`-must_not` search query.
+    pub fn search(&self, raw_query: &str, limit: usize) -> Vec<SearchResult> {
+        if self.doc_lengths.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let pq = parse_search_query(raw_query);
+
+        let mut excluded = BTreeSet::new();
+        for neg in &pq.must_not_terms {
+            if let Some(list) = self.postings.get(neg) {
+                for p in list {
+                    excluded.insert(p.doc_id);
+                }
+            }
+        }
+
+        let mut required_filter: Option<BTreeSet<DocId>> = None;
+        for must in &pq.must_terms {
+            let docs: BTreeSet<DocId> = self
+                .postings
+                .get(must)
+                .map(|l| l.iter().map(|p| p.doc_id).collect())
+                .unwrap_or_default();
+            required_filter = Some(match required_filter {
+                None => docs,
+                Some(cur) => cur.intersection(&docs).copied().collect(),
+            });
+        }
+        for phrase in &pq.phrases {
+            let docs = self.docs_matching_phrase(phrase);
+            required_filter = Some(match required_filter {
+                None => docs,
+                Some(cur) => cur.intersection(&docs).copied().collect(),
+            });
+        }
+
+        let mut scoring_terms = pq.optional_terms.clone();
+        for m in &pq.must_terms {
+            scoring_terms.push(m.clone());
+        }
+        for ph in &pq.phrases {
+            for w in ph {
+                scoring_terms.push(w.clone());
+            }
+        }
+
+        let avgdl = self.avg_doc_len().max(1.0);
+        let mut scores: BTreeMap<DocId, f64> = BTreeMap::new();
+
+        for term in &scoring_terms {
+            let Some(list) = self.postings.get(term) else {
+                continue;
+            };
+            let idf = self.term_idf(list.len());
+            for p in list {
+                if excluded.contains(&p.doc_id) {
+                    continue;
+                }
+                if let Some(ref req_set) = required_filter {
+                    if !req_set.contains(&p.doc_id) {
+                        continue;
+                    }
+                }
+                let dl = *self.doc_lengths.get(&p.doc_id).unwrap_or(&1) as f64;
+                let tf = p.positions.len() as f64;
+                let numer = tf * (self.k1 + 1.0);
+                let denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / avgdl));
+                *scores.entry(p.doc_id).or_insert(0.0) += idf * (numer / denom);
+            }
+        }
+
+        // If query consisted only of phrases/musts and scores happened to be 0.0 (e.g. N=1 edge case), preserve matches
+        if scores.is_empty() {
+            if let Some(req_set) = required_filter {
+                for doc_id in req_set {
+                    if !excluded.contains(&doc_id) {
+                        scores.insert(doc_id, 1.0);
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<SearchResult> = scores
+            .into_iter()
+            .map(|(doc_id, score)| SearchResult { doc_id, score })
+            .collect();
+        out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
+        out.truncate(limit);
+        out
+    }
+
+    /// Typo-tolerant BM25 search expanding unknown query tokens to dictionary terms within `max_edits` Damerau-Levenshtein distance.
+    pub fn search_fuzzy(&self, raw_query: &str, max_edits: usize, limit: usize) -> Vec<SearchResult> {
+        let direct = self.search(raw_query, limit);
+        if !direct.is_empty() || max_edits == 0 {
+            return direct;
+        }
+
+        let mut expanded_words = Vec::new();
+        for (q_tok, _) in tokenize_with_positions(raw_query) {
+            if self.postings.contains_key(&q_tok) {
+                expanded_words.push(q_tok);
+                continue;
+            }
+            for dict_term in self.postings.keys() {
+                if dict_term.len().abs_diff(q_tok.len()) <= max_edits
+                    && damerau_levenshtein(&q_tok, dict_term) <= max_edits
+                {
+                    expanded_words.push(dict_term.clone());
+                }
+            }
+        }
+        if expanded_words.is_empty() {
+            return Vec::new();
+        }
+        self.search(&expanded_words.join(" "), limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bm25_ranking_exact_phrase_boolean_exclusion_and_fuzzy_transposition() {
+        let mut idx = Bm25Index::default();
+        idx.index_document(
+            1,
+            "DeepSeek R1 reasoning model with 128k context window and spot order book trading",
+        );
+        idx.index_document(
+            2,
+            "Claude Sonnet coding and tool calling model on the order book gateway",
+        );
+        idx.index_document(
+            3,
+            "Book of spot illustrations and historical order catalogs",
+        );
+
+        // Exact phrase "spot order book" only appears adjacently in doc 1 (not doc 3 where words are scattered!)
+        let phrase_hits = idx.search("\"spot order book\"", 5);
+        assert_eq!(phrase_hits.len(), 1);
+        assert_eq!(phrase_hits[0].doc_id, 1);
+
+        // Boolean +order -historical excludes doc 3
+        let bool_hits = idx.search("+order -historical reasoning", 5);
+        assert_eq!(bool_hits.len(), 2);
+        assert_eq!(bool_hits[0].doc_id, 1); // boosted by "reasoning"
+
+        // Fuzzy transposition typo: "deepseke" -> "deepseek" (1 adjacent transposition edit!)
+        assert_eq!(damerau_levenshtein("deepseke", "deepseek"), 1);
+        let fuzzy_hits = idx.search_fuzzy("deepseke", 1, 5);
+        assert_eq!(fuzzy_hits.len(), 1);
+        assert_eq!(fuzzy_hits[0].doc_id, 1);
+    }
+}

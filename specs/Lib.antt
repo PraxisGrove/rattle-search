@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Fuzzy typo-tolerance edit distance bound invariant: max_edits <= 4.
+abbrev pub valid_fuzzy_edit_distance : ℕ → Bool
+valid_fuzzy_edit_distance edits = leb edits 4

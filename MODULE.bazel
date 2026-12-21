@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-search: Positional inverted index, Okapi BM25 ranking, phrase queries, and Damerau-Levenshtein fuzzy search."""
+
+module(
+    name = "rattle_search",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
